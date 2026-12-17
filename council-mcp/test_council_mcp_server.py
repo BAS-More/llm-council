@@ -21,7 +21,8 @@ def _load(rel):
     return m
 
 
-mod = _load("scripts/council-mcp/council_mcp_server.py")
+# The server lives at council-mcp/ (the old scripts/council-mcp/ path no longer exists).
+mod = _load("council-mcp/council_mcp_server.py")
 
 
 def test_clamp_wait_caps_below_cloudflare():
@@ -96,6 +97,50 @@ def test_poll_until_times_out_pending():
     out = mod.poll_until("job", wait=6, getter=lambda _j: ("pending", {}),
                          sleeper=lambda _s: None, interval=3)
     assert out["status"] == "pending"
+
+
+# --- token file, two slots, counters (rotation without restart) ---------------
+
+def test_parse_token_file():
+    assert mod.parse_token_file("current=a1\nprevious=b2\n# x\njunk") == {"current": "a1", "previous": "b2"}
+    assert mod.parse_token_file("") == {}
+
+
+def test_slots_accept_current_and_previous_only():
+    slots = {"current": "new-token", "previous": "old-token"}
+    assert mod.check_bearer_slots("Bearer new-token", slots)[2] == "current"
+    assert mod.check_bearer_slots("Bearer old-token", slots)[2] == "previous"
+    assert mod.check_bearer_slots("Bearer other", slots)[0] is False
+    assert mod.check_bearer_slots("Bearer new-token", {})[0] is False          # fail-closed
+    assert mod.check_bearer_slots("Bearer old-token", {"current": "new-token"})[0] is False
+
+
+def test_token_store_prefers_file_and_reloads_without_restart(tmp_path):
+    f = tmp_path / "tokens"
+    store = mod.TokenStore(str(f), "env-token")
+    assert store.slots() == {"current": "env-token"} and store.source() == "env"  # no file yet
+    f.write_text("current=file-old\n", encoding="utf-8")
+    assert store.slots() == {"current": "file-old"} and store.source() == "file"
+    tmp = tmp_path / ".tmp"
+    tmp.write_text("current=file-new\nprevious=file-old\n", encoding="utf-8")
+    os.replace(tmp, f)                                     # atomic replace, as the vault does
+    assert store.slots() == {"current": "file-new", "previous": "file-old"}
+    tmp.write_text("current=file-new\n", encoding="utf-8")
+    os.replace(tmp, f)
+    assert store.slots() == {"current": "file-new"}
+
+
+def test_token_store_falls_back_to_env_on_empty_file(tmp_path):
+    f = tmp_path / "tokens"
+    f.write_text("previous=only-old\n", encoding="utf-8")
+    assert mod.TokenStore(str(f), "env-token").slots() == {"current": "env-token"}
+    assert mod.TokenStore(str(f), "").slots() == {}                          # both empty: deny
+
+
+def test_counters_count_per_slot():
+    c = mod.AuthCounters()
+    c.hit("current"), c.hit("current"), c.hit("previous"), c.hit(None)
+    assert c.snapshot() == {"current": 2, "previous": 1}
 
 
 def _run():

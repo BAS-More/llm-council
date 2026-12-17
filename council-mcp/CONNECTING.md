@@ -89,11 +89,15 @@ The result carries `synthesis`, `chairman`, `roles_responded`, `stage1`, `stage2
 
 ## Rotating the token
 
-```powershell
-# 1) new token in vault
-$new = py -3.13 -c "import secrets; print(secrets.token_urlsafe(32))"
-& "C:\Dev\tools\vault\vault.bat" set council-mcp token $new
-# 2) update the server-side .env on Hetzner (COUNCIL_MCP_TOKEN) + recreate the container
-#    ssh root@178.104.86.210 ... docker compose up -d --force-recreate council-mcp
-# 3) re-point clients: re-export COUNCIL_MCP_TOKEN (Option A) or claude mcp remove/add (Option B)
-```
+Rotation is done by the claude-vault self-issued rotation engine (BAS-More/claude-vault,
+`docs/rotation-autopilot/PLAN.md`), with no restart and no 401 window:
+
+1. the vault mints a new token and writes `current=<new>` and `previous=<old>` into
+   `/opt/ecosystem/council-tokens/tokens` on the server (the server re-reads it; both work);
+2. it promotes the new token in the vault and restarts the 1MCP hub so clients use it;
+3. it waits until `/internal/auth-counters` shows no more `previous` logins while
+   `current` rises, then writes `current=<new>` only (the old token stops working).
+
+Do NOT pass a token on a command line. The old manual steps here did, via
+`vault.bat set council-mcp token $new`, which any process on the PC can read.
+If you must set it by hand, pipe it in: `<generate> | vault.bat set council-mcp token`.

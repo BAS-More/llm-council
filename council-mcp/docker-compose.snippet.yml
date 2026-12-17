@@ -12,10 +12,14 @@
       dockerfile: Dockerfile
     environment:
       - COUNCIL_BASE_URL=http://llm-council:8001
-      - COUNCIL_MCP_TOKEN=${COUNCIL_MCP_TOKEN}      # from /opt/ecosystem/.env
+      - COUNCIL_MCP_TOKEN=${COUNCIL_MCP_TOKEN}      # fallback, from /opt/ecosystem/.env
+      - COUNCIL_MCP_TOKEN_FILE=/run/council-tokens/tokens   # preferred; hot-reloaded
       - COUNCIL_POLL_INTERVAL=3
+    volumes:
+      # a DIRECTORY mount (not the file): an atomic replace on the host stays visible
+      - /opt/ecosystem/council-tokens:/run/council-tokens:ro
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"   # host loopback only: lets claude-vault probe over ssh
     depends_on:
       - llm-council
     restart: unless-stopped
