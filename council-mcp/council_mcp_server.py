@@ -90,14 +90,21 @@ def parse_token_file(text):
 class TokenStore:
     """Accepted tokens. Re-reads COUNCIL_MCP_TOKEN_FILE when its (mtime, size, inode)
     changes; opens it by PATH each time, so an atomic replace on the host is seen
-    through a directory bind mount. Falls back to the env token when the file is
-    absent, unreadable, or has no current token (fail-closed only if both are empty)."""
+    through a directory bind mount.
+
+    The env token (COUNCIL_MCP_TOKEN) is a FIRST-INSTALL fallback only: it applies
+    until the file has been loaded successfully once. After that the file is STICKY:
+      * the file disappears, or has no current= line  -> deny everyone (fail-closed),
+        never fall back to the env token (it may be a retired one);
+      * a transient read error (e.g. EMFILE, EIO)     -> keep the last good tokens and
+        retry on the next request (the failed read is not cached)."""
 
     def __init__(self, path, env_token):
         self.path = path or ""
         self.env_token = env_token or ""
         self._sig = None
         self._file = {}
+        self._loaded_once = False
         self._lock = threading.Lock()
 
     def _refresh(self):
@@ -106,17 +113,21 @@ class TokenStore:
         try:
             st = os.stat(self.path)
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
+        except FileNotFoundError:
             self._sig, self._file = None, {}
             return
+        except OSError:
+            return                              # transient: keep last good, retry later
         if sig == self._sig:
             return
         try:
             with open(self.path, encoding="utf-8") as f:
                 parsed = parse_token_file(f.read())
         except OSError:
-            parsed = {}
+            return                              # transient: do not cache the failure
         self._sig, self._file = sig, parsed
+        if parsed.get("current"):
+            self._loaded_once = True
 
     def slots(self):
         """{'current': ..., 'previous': ...} actually in force (previous may be absent)."""
@@ -124,12 +135,18 @@ class TokenStore:
             self._refresh()
             if self._file.get("current"):
                 return dict(self._file)
+            if self._loaded_once:
+                return {}                       # sticky file mode: never revert to env
         return {"current": self.env_token} if self.env_token else {}
 
     def source(self):
         with self._lock:
             self._refresh()
-            return "file" if self._file.get("current") else ("env" if self.env_token else "none")
+            if self._file.get("current"):
+                return "file"
+            if self._loaded_once:
+                return "none"
+            return "env" if self.env_token else "none"
 
 
 def check_bearer_slots(authorization, slots):
@@ -153,11 +170,31 @@ def check_bearer_slots(authorization, slots):
     return (True, "ok", matched)
 
 
+# Requests from claude-vault's own server helper (probes) are not client logins: they
+# must not make the soak's "current rose" condition true by themselves.
+PROBE_USER_AGENT = "claude-vault-remote/1"
+
+
+def is_internal_request(headers, path):
+    """/internal/* is served only to direct local callers (the vault's helper over the
+    host-loopback port). Anything that came through Caddy/Cloudflare carries a
+    forwarding header and is refused."""
+    if not path.startswith("/internal/"):
+        return True
+    return not any(h in headers for h in ("x-forwarded-for", "cf-connecting-ip", "x-real-ip"))
+
+
+def counts_as_login(path, user_agent):
+    """Only real /mcp traffic from real clients counts towards the per-slot counters."""
+    return path.rstrip("/") == "/mcp" and (user_agent or "") != PROBE_USER_AGENT
+
+
 class AuthCounters:
-    """Successful /mcp logins per slot. Counts only; never a token or a digest."""
+    """Successful /mcp logins per slot, plus rejected attempts. Counts only; never a
+    token or a digest."""
 
     def __init__(self):
-        self._c = {"current": 0, "previous": 0}
+        self._c = {"current": 0, "previous": 0, "unauthorized": 0}
         self._lock = threading.Lock()
 
     def hit(self, slot):
@@ -307,26 +344,33 @@ if _RUNTIME:
     # --- Bearer auth (fail-closed) wrapping the streamable-HTTP app ---
     class BearerAuthMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
-            if request.url.path in ("/healthz", "/health"):
+            path = request.url.path
+            if path in ("/healthz", "/health"):
                 return await call_next(request)
+            if not is_internal_request(request.headers, path):
+                return JSONResponse({"error": "not found"}, status_code=404)
             ok, reason, slot = check_bearer_slots(request.headers.get("authorization"),
                                                   TOKENS.slots())
             if not ok:
+                if counts_as_login(path, request.headers.get("user-agent")):
+                    COUNTERS.hit("unauthorized")
                 return JSONResponse({"error": "unauthorized", "reason": reason}, status_code=401)
-            if request.url.path != "/internal/auth-counters":
-                COUNTERS.hit(slot)          # the counters poll itself is not a client login
+            if counts_as_login(path, request.headers.get("user-agent")):
+                COUNTERS.hit(slot)
             return await call_next(request)
 
     async def _healthz(request):
-        slots = TOKENS.slots()
+        # Public (through Cloudflare): never reveals whether a rotation is in progress.
         return JSONResponse({"status": "ok", "service": "council-mcp",
                              "council": COUNCIL_BASE_URL,
-                             "auth": "configured" if slots.get("current") else "MISSING-TOKEN",
-                             "tokens": sum(1 for v in slots.values() if v),
-                             "token_source": TOKENS.source()})
+                             "auth": "configured" if TOKENS.slots().get("current") else "MISSING-TOKEN"})
 
     async def _auth_counters(request):
-        return JSONResponse(COUNTERS.snapshot())
+        # Local only (is_internal_request): counts, token COUNT and source, never values.
+        slots = TOKENS.slots()
+        body = COUNTERS.snapshot()
+        body.update(tokens=sum(1 for v in slots.values() if v), source=TOKENS.source())
+        return JSONResponse(body)
 
     app = mcp.streamable_http_app()
     app.add_middleware(BearerAuthMiddleware)

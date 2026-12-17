@@ -42,13 +42,13 @@ def _login(c, token):
 
 def test_rotation_without_restart(client):
     c, f = client
-    h = c.get("/healthz").json()
-    assert h["tokens"] == 1 and h["token_source"] == "file"
+    info = _login(c, "old-token-000000000000").json()
+    assert info["tokens"] == 1 and info["source"] == "file"
     assert _login(c, "old-token-000000000000").status_code == 200
     _swap(f, "current=new-token-000000000000\nprevious=old-token-000000000000\n")
     assert _login(c, "new-token-000000000000").status_code == 200
     assert _login(c, "old-token-000000000000").status_code == 200       # dual-accept
-    assert c.get("/healthz").json()["tokens"] == 2
+    assert _login(c, "new-token-000000000000").json()["tokens"] == 2
     _swap(f, "current=new-token-000000000000\n")
     assert _login(c, "old-token-000000000000").status_code == 401       # retired
     assert _login(c, "new-token-000000000000").status_code == 200
@@ -59,9 +59,19 @@ def test_counters_count_mcp_logins_per_slot_but_not_their_own_polls(client):
     _swap(f, "current=new-token-000000000000\nprevious=old-token-000000000000\n")
     for tok in ("new-token-000000000000", "old-token-000000000000", "new-token-000000000000"):
         c.post("/mcp", headers={"Authorization": f"Bearer {tok}"}, json={})
+    c.post("/mcp", headers={"Authorization": "Bearer wrong"}, json={})
+    c.post("/mcp", headers={"Authorization": "Bearer new-token-000000000000",
+                            "User-Agent": "claude-vault-remote/1"}, json={})    # our probe
     counts = _login(c, "new-token-000000000000").json()
-    assert counts == {"current": 2, "previous": 1}
+    assert (counts["current"], counts["previous"], counts["unauthorized"]) == (2, 1, 1)
     assert _login(c, "new-token-000000000000").json() == counts        # polling adds nothing
+
+
+def test_internal_endpoint_refuses_requests_through_the_proxy(client):
+    c, _ = client
+    r = c.get("/internal/auth-counters", headers={
+        "Authorization": "Bearer old-token-000000000000", "X-Forwarded-For": "203.0.113.9"})
+    assert r.status_code == 404
 
 
 def test_counters_require_a_valid_token(client):
@@ -70,7 +80,8 @@ def test_counters_require_a_valid_token(client):
     assert _login(c, "wrong").status_code == 401
 
 
-def test_healthz_never_reveals_a_token(client):
+def test_healthz_never_reveals_a_token_or_rotation_state(client):
     c, _ = client
-    body = c.get("/healthz").text
-    assert "old-token" not in body
+    body = c.get("/healthz").json()
+    assert "old-token" not in str(body)
+    assert "tokens" not in body and "token_source" not in body

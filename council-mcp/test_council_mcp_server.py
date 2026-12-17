@@ -130,17 +130,69 @@ def test_token_store_prefers_file_and_reloads_without_restart(tmp_path):
     assert store.slots() == {"current": "file-new"}
 
 
-def test_token_store_falls_back_to_env_on_empty_file(tmp_path):
+def test_env_is_a_first_install_fallback_only(tmp_path):
     f = tmp_path / "tokens"
     f.write_text("previous=only-old\n", encoding="utf-8")
-    assert mod.TokenStore(str(f), "env-token").slots() == {"current": "env-token"}
+    assert mod.TokenStore(str(f), "env-token").slots() == {"current": "env-token"}  # never loaded
     assert mod.TokenStore(str(f), "").slots() == {}                          # both empty: deny
+
+
+def test_file_mode_is_sticky_and_fails_closed(tmp_path):
+    # After a rotation the env token is a RETIRED one: losing the file must deny,
+    # never bring the old token back (P3 review F1).
+    f = tmp_path / "tokens"
+    f.write_text("current=rotated-token\n", encoding="utf-8")
+    store = mod.TokenStore(str(f), "retired-env-token")
+    assert store.slots() == {"current": "rotated-token"}
+    os.remove(f)
+    assert store.slots() == {} and store.source() == "none"
+    f.write_text("\n", encoding="utf-8")
+    assert store.slots() == {}
+    f.write_text("current=rotated-token\n", encoding="utf-8")
+    assert store.slots() == {"current": "rotated-token"}
+
+
+def test_transient_read_error_keeps_last_good_and_retries(tmp_path, monkeypatch):
+    f = tmp_path / "tokens"
+    f.write_text("current=t1\n", encoding="utf-8")
+    store = mod.TokenStore(str(f), "env-token")
+    assert store.slots() == {"current": "t1"}
+    tmp = tmp_path / ".tmp"
+    tmp.write_text("current=t2\nprevious=t1\n", encoding="utf-8")
+    os.replace(tmp, f)
+    real_open = open
+    fails = {"n": 1}
+
+    def flaky_open(path, *a, **k):
+        if str(path) == str(f) and fails["n"]:
+            fails["n"] -= 1
+            raise OSError(24, "Too many open files")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", flaky_open)
+    assert store.slots() == {"current": "t1"}                 # last good, not env
+    assert store.slots() == {"current": "t2", "previous": "t1"}   # retried, not cached
+
+
+def test_internal_paths_refuse_forwarded_requests():
+    assert mod.is_internal_request({}, "/internal/auth-counters") is True
+    assert mod.is_internal_request({"x-forwarded-for": "1.2.3.4"}, "/internal/auth-counters") is False
+    assert mod.is_internal_request({"cf-connecting-ip": "1.2.3.4"}, "/internal/x") is False
+    assert mod.is_internal_request({"x-forwarded-for": "1.2.3.4"}, "/mcp") is True
+
+
+def test_only_real_mcp_traffic_counts():
+    assert mod.counts_as_login("/mcp", "claude-code/1") is True
+    assert mod.counts_as_login("/mcp/", "node") is True
+    assert mod.counts_as_login("/mcp", mod.PROBE_USER_AGENT) is False    # our own probes
+    assert mod.counts_as_login("/internal/auth-counters/", "x") is False
+    assert mod.counts_as_login("/nope", "x") is False
 
 
 def test_counters_count_per_slot():
     c = mod.AuthCounters()
     c.hit("current"), c.hit("current"), c.hit("previous"), c.hit(None)
-    assert c.snapshot() == {"current": 2, "previous": 1}
+    assert c.snapshot() == {"current": 2, "previous": 1, "unauthorized": 0}
 
 
 def _run():
